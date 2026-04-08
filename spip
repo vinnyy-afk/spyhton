@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ============================================================================
+# spip - Install Python packages in the spython sandbox
+#
+# Usage:
+#   spip install requests flask    Install packages
+#   spip list                      List installed packages
+#   spip freeze                    Output requirements.txt format
+#   spip uninstall requests        Remove packages
+#
+# This is a thin wrapper that delegates to spython's persistent container.
+# ============================================================================
+
+# Find spython (should be in the same directory or in PATH)
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+if [ -x "$SCRIPT_DIR/spython" ]; then
+    SPYTHON="$SCRIPT_DIR/spython"
+elif command -v spython &>/dev/null; then
+    SPYTHON="spython"
+else
+    echo "[spip] Error: spython not found. Install it first." >&2
+    exit 1
+fi
+
+# Source spython's config by exporting the same env vars
+# Then call spython's pip function
+
+# We re-use spython internals via a simple approach:
+# spython's container is the same, so we just docker exec pip into it
+
+SPYTHON_CONTAINER="${SPYTHON_CONTAINER:-spython-persistent}"
+
+# Check container is running
+if ! docker container inspect -f '{{.State.Running}}' "$SPYTHON_CONTAINER" &>/dev/null 2>&1; then
+    echo "[spip] Container not running. Starting via spython..."
+    "$SPYTHON" --setup
+fi
+
+if [ "$(docker container inspect -f '{{.State.Running}}' "$SPYTHON_CONTAINER" 2>/dev/null)" != "true" ]; then
+    docker start "$SPYTHON_CONTAINER" >/dev/null
+fi
+
+# Run pip in the persistent container
+exec docker exec -it "$SPYTHON_CONTAINER" pip "$@"

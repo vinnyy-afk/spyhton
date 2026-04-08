@@ -1,0 +1,332 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ============================================================================
+# spython - Run Python in a sandboxed Docker container
+# 
+# Usage:
+#   spython script.py          Run a script (mounts current directory only)
+#   spython -m module           Run a module
+#   spython                     Interactive REPL
+#   spython --setup             Build/rebuild the container image
+#   spython --destroy           Remove container and image
+#   spython --status            Show container status and installed packages
+#   spython --help              Show this help
+#
+# Environment variables:
+#   SPYTHON_IMAGE       Docker image name (default: spython-sandbox)
+#   SPYTHON_CONTAINER   Container name (default: spython-persistent)
+#   SPYTHON_PYTHON      Python version in image (default: 3.12)
+#   SPYTHON_ALLOWED     Colon-separated allowed directories
+#                       (default: $HOME/projects:$HOME/Desktop:$HOME/Documents:/tmp)
+#   SPYTHON_NETWORK     Enable network in run mode: 0 or 1 (default: 0)
+# ============================================================================
+
+SPYTHON_IMAGE="${SPYTHON_IMAGE:-spython-sandbox}"
+SPYTHON_CONTAINER="${SPYTHON_CONTAINER:-spython-persistent}"
+SPYTHON_PYTHON="${SPYTHON_PYTHON:-3.12}"
+SPYTHON_NETWORK="${SPYTHON_NETWORK:-0}"
+
+# Default allowed directories (override with SPYTHON_ALLOWED env var)
+DEFAULT_ALLOWED="$HOME/projects:$HOME/Desktop:$HOME/Documents:$HOME/Git:/tmp"
+SPYTHON_ALLOWED="${SPYTHON_ALLOWED:-$DEFAULT_ALLOWED}"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
+# ----------------------------
+# Helper functions
+# ----------------------------
+
+log_info()  { echo -e "${BLUE}[spython]${NC} $*"; }
+log_ok()    { echo -e "${GREEN}[spython]${NC} $*"; }
+log_warn()  { echo -e "${YELLOW}[spython]${NC} $*"; }
+log_error() { echo -e "${RED}[spython]${NC} $*" >&2; }
+
+show_help() {
+    sed -n '/^# Usage:/,/^# ====/p' "$0" | sed 's/^# \?//'
+    echo ""
+    echo "Current config:"
+    echo "  Image:      $SPYTHON_IMAGE"
+    echo "  Container:  $SPYTHON_CONTAINER"
+    echo "  Python:     $SPYTHON_PYTHON"
+    echo "  Network:    $([ "$SPYTHON_NETWORK" = "1" ] && echo "enabled" || echo "disabled")"
+    echo "  Allowed:    $SPYTHON_ALLOWED"
+}
+
+# Check if Docker is available and running
+check_docker() {
+    if ! command -v docker &>/dev/null; then
+        log_error "Docker not found. Install Docker Desktop: https://docker.com/products/docker-desktop"
+        exit 1
+    fi
+    if ! docker info &>/dev/null 2>&1; then
+        log_error "Docker is not running. Start Docker Desktop first."
+        exit 1
+    fi
+}
+
+# Check if the spython image exists
+image_exists() {
+    docker image inspect "$SPYTHON_IMAGE" &>/dev/null 2>&1
+}
+
+# Check if the persistent container exists
+container_exists() {
+    docker container inspect "$SPYTHON_CONTAINER" &>/dev/null 2>&1
+}
+
+# Check if the persistent container is running
+container_running() {
+    [ "$(docker container inspect -f '{{.State.Running}}' "$SPYTHON_CONTAINER" 2>/dev/null)" = "true" ]
+}
+
+# ----------------------------
+# Setup: build image + create persistent container
+# ----------------------------
+
+setup() {
+    check_docker
+    log_info "Building spython image (Python ${SPYTHON_PYTHON})..."
+
+    # Minimal Dockerfile - just Python + pip
+    local dockerfile
+    dockerfile=$(mktemp)
+    cat > "$dockerfile" <<DOCKERFILE
+FROM python:${SPYTHON_PYTHON}-slim
+RUN groupadd -r spython && useradd -r -g spython -m -s /bin/bash spython
+ENV PIP_USER=1
+ENV PYTHONUSERBASE=/home/spython/.local
+ENV PATH="/home/spython/.local/bin:\${PATH}"
+USER spython
+WORKDIR /workspace
+DOCKERFILE
+
+    docker build -t "$SPYTHON_IMAGE" -f "$dockerfile" . 
+    rm -f "$dockerfile"
+
+    # Remove old container if exists
+    if container_exists; then
+        log_info "Removing old container..."
+        docker rm -f "$SPYTHON_CONTAINER" &>/dev/null
+    fi
+
+    # Create persistent container (stopped, we'll exec into it)
+    log_info "Creating persistent container..."
+    docker create \
+        --name "$SPYTHON_CONTAINER" \
+        --user spython \
+        -it \
+        "$SPYTHON_IMAGE" \
+        sleep infinity >/dev/null
+
+    log_ok "Setup complete! You can now use spython and spip."
+}
+
+# ----------------------------
+# Directory whitelist check
+# ----------------------------
+
+check_allowed_dir() {
+    local cwd="$1"
+
+    # Parse colon-separated allowed dirs
+    IFS=':' read -ra DIRS <<< "$SPYTHON_ALLOWED"
+    for dir in "${DIRS[@]}"; do
+        # Resolve to absolute path
+        dir="$(cd "$dir" 2>/dev/null && pwd || echo "$dir")"
+        if [[ "$cwd" == "$dir"* ]]; then
+            return 0
+        fi
+    done
+
+    log_error "Directory not allowed: $cwd"
+    log_error ""
+    log_error "Allowed directories:"
+    for dir in "${DIRS[@]}"; do
+        log_error "  - $dir"
+    done
+    log_error ""
+    log_error "Add directories with: export SPYTHON_ALLOWED=\"\$SPYTHON_ALLOWED:/your/path\""
+    exit 1
+}
+
+# ----------------------------
+# Ensure container is running
+# ----------------------------
+
+ensure_running() {
+    check_docker
+
+    if ! image_exists; then
+        log_warn "Image not found. Running setup..."
+        setup
+    fi
+
+    if ! container_exists; then
+        log_warn "Container not found. Running setup..."
+        setup
+    fi
+
+    if ! container_running; then
+        docker start "$SPYTHON_CONTAINER" >/dev/null
+    fi
+}
+
+# ----------------------------
+# Run python in the container
+# ----------------------------
+
+run_python() {
+    ensure_running
+
+    local cwd
+    cwd="$(pwd)"
+
+    # If there are arguments (script or module), check directory
+    if [ $# -gt 0 ]; then
+        check_allowed_dir "$cwd"
+    fi
+
+    # Build docker exec command
+    local -a cmd=(docker exec)
+
+    # Interactive mode if no args (REPL) or if stdin is a terminal
+    if [ $# -eq 0 ] || [ -t 0 ]; then
+        cmd+=(-it)
+    fi
+
+    # Mount current directory if we have args
+    if [ $# -gt 0 ]; then
+        # We need to copy files in since exec can't mount
+        # Instead, we use docker run with the persistent volume approach
+        run_python_with_mount "$@"
+        return
+    fi
+
+    # REPL mode - no mount needed
+    "${cmd[@]}" "$SPYTHON_CONTAINER" python3
+}
+
+run_python_with_mount() {
+    local cwd
+    cwd="$(pwd)"
+
+    local -a docker_args=(
+        docker run --rm
+        --user spython
+        --volumes-from "$SPYTHON_CONTAINER"
+        -v "$cwd:/workspace:rw"
+        -w /workspace
+    )
+
+    # Network isolation (default: no network)
+    if [ "$SPYTHON_NETWORK" != "1" ]; then
+        docker_args+=(--network none)
+    fi
+
+    # Security: drop all capabilities, read-only root fs
+    docker_args+=(
+        --cap-drop ALL
+        --security-opt no-new-privileges
+        --read-only
+        --tmpfs /tmp:rw,noexec,nosuid
+    )
+
+    # Interactive if terminal
+    if [ -t 0 ]; then
+        docker_args+=(-it)
+    fi
+
+    docker_args+=("$SPYTHON_IMAGE" python3 "$@")
+
+    "${docker_args[@]}"
+}
+
+# ----------------------------
+# Run pip in the container
+# ----------------------------
+
+run_pip() {
+    ensure_running
+
+    # pip runs directly in the persistent container so packages persist
+    local -a cmd=(docker exec)
+
+    if [ -t 0 ]; then
+        cmd+=(-it)
+    fi
+
+    # Enable network temporarily for pip
+    "${cmd[@]}" "$SPYTHON_CONTAINER" pip "$@"
+}
+
+# ----------------------------
+# Status
+# ----------------------------
+
+show_status() {
+    check_docker
+    echo -e "${BLUE}=== spython status ===${NC}"
+    echo ""
+
+    if image_exists; then
+        log_ok "Image: $SPYTHON_IMAGE exists"
+    else
+        log_warn "Image: not built (run: spython --setup)"
+        return
+    fi
+
+    if container_running; then
+        log_ok "Container: $SPYTHON_CONTAINER running"
+    elif container_exists; then
+        log_warn "Container: $SPYTHON_CONTAINER stopped"
+    else
+        log_warn "Container: not created (run: spython --setup)"
+        return
+    fi
+
+    echo ""
+    echo -e "${BLUE}Installed packages:${NC}"
+    if container_running; then
+        docker exec "$SPYTHON_CONTAINER" pip list 2>/dev/null || echo "  (unable to list)"
+    else
+        docker start "$SPYTHON_CONTAINER" >/dev/null
+        docker exec "$SPYTHON_CONTAINER" pip list 2>/dev/null || echo "  (unable to list)"
+    fi
+}
+
+# ----------------------------
+# Destroy
+# ----------------------------
+
+destroy() {
+    check_docker
+    log_warn "This will remove the container and all installed packages."
+    read -p "Continue? [y/N] " -n 1 -r
+    echo
+    if [[ $REPLY =~ ^[Yy]$ ]]; then
+        docker rm -f "$SPYTHON_CONTAINER" &>/dev/null && log_ok "Container removed" || true
+        docker rmi -f "$SPYTHON_IMAGE" &>/dev/null && log_ok "Image removed" || true
+    fi
+}
+
+# ----------------------------
+# Main entrypoint
+# ----------------------------
+
+main() {
+    case "${1:-}" in
+        --setup)    setup ;;
+        --destroy)  destroy ;;
+        --status)   show_status ;;
+        --help|-h)  show_help ;;
+        *)          run_python "$@" ;;
+    esac
+}
+
+main "$@"
